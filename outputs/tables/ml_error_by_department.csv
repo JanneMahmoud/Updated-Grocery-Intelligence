@@ -1,0 +1,22 @@
+department,rows,actual_positive_rate,predicted_positive_rate,false_negatives,false_positives
+produce,28013,0.127,0.159,1772,2664
+dairy eggs,15163,0.128,0.171,853,1502
+snacks,10646,0.095,0.098,556,582
+frozen,8513,0.088,0.09,449,470
+beverages,8050,0.13,0.173,437,782
+pantry,10480,0.045,0.02,386,127
+canned goods,5033,0.067,0.049,255,164
+bakery,3753,0.113,0.144,216,332
+deli,3478,0.107,0.126,196,263
+household,4175,0.055,0.033,184,95
+dry goods pasta,3940,0.06,0.045,172,113
+breakfast,2782,0.082,0.087,139,151
+meat seafood,2508,0.091,0.091,138,139
+personal care,2890,0.043,0.019,108,39
+babies,1386,0.082,0.087,64,70
+international,1503,0.044,0.021,57,23
+missing,393,0.104,0.196,19,55
+alcohol,515,0.068,0.097,18,33
+pets,370,0.097,0.162,15,39
+other,185,0.049,0.043,7,6
+bulk,124,0.097,0.089,6,5
