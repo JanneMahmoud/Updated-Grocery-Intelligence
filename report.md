@@ -89,15 +89,16 @@ Support, confidence and lift are reported for every rule.
   customer-product history (times bought, order rate, recency), next-order timing.
   All history comes from prior orders only; the next order contributes only its timing.
 - **Sampling:** the feature table is built by Spark for all train customers; a reproducible
-  sample of 12,000 customers (seed 42) is used for scikit-learn.
-- **Split:** 70/15/15 **by customer** (GroupShuffleSplit) — no customer in two sets.
+  sample of 12,000 customers (seed 42) is used for PySpark MLlib training.
+- **Split:** 70/15/15 **by customer** (Spark hashed customer split) — no customer in two sets.
 - **Pipeline:** median/most-frequent imputation, standard scaling, one-hot encoding — fitted
-  on training data only, saved together with the model.
-- **Models:** Logistic Regression, Random Forest, HistGradientBoosting. Default baselines,
-  then randomised search (8 combinations, 3-fold GroupKFold, scoring = PR-AUC).
+  on training data only, saved together with the model as a Spark `PipelineModel`.
+- **Models:** PySpark MLlib Logistic Regression, Random Forest, Gradient-Boosted Trees. Default
+  baselines, then randomised search (8 combinations, 3-fold grouped CV, scoring = PR-AUC).
 - **Imbalance:** no resampling; PR-AUC/F1 metrics, threshold chosen on validation,
-  `class_weight` as a tuning option.
-- **XAI:** SHAP (TreeExplainer / LinearExplainer), one-hot department contributions summed.
+  balanced `weightCol` as a tuning option.
+- **XAI:** SHAP `KernelExplainer` (model-agnostic) around the Spark pipeline; one-hot department
+  contributions summed.
 
 ## 4. Results
 
@@ -167,6 +168,6 @@ PR-AUC, what the explanations show, and future work.]
 | 10:30 | About page | Limitations and future work |
 
 **Likely questions.** Why PR-AUC and not accuracy? (imbalance) · How did you avoid leakage?
-(prior-only features, customer split, untouched test set) · Why sample for ML? (scikit-learn
-runs on one machine; Spark built features on all data) · Why these FP-Growth thresholds?
+(prior-only features, customer split, untouched test set) · Why sample for ML? (the driver
+runs MLlib on one machine; Spark built features on all data) · Why these FP-Growth thresholds?
 (frequent enough to be reliable, fast on a laptop) · Are scores probabilities? (see calibration).

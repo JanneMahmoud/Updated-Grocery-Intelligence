@@ -71,14 +71,14 @@ with st.container(border=True):
     c3.markdown("""
 **3 · This dashboard**
 - Streamlit multipage app with cached data and model
-- Reads small prepared tables — no Spark needed while browsing
+- Small prepared tables keep browsing fast; Spark loads the saved model when needed
 - Filters (department, day, hour, product, customer) change real results
 - The saved pipeline scores test customers it never saw in training
 """)
 
 with st.container(border=True):
     utils.section_title("Technology", "chart")
-    st.markdown("Python 3.11 · Apache Spark / PySpark 3.5 · scikit-learn · SHAP · pandas · "
+    st.markdown("Python 3.11 · Apache Spark / PySpark 3.5 · PySpark MLlib · SHAP · pandas · "
                 "Plotly · Streamlit · VS Code")
     st.markdown("**Images:** grocery photographs from Unsplash / Pexels (free licences) — see "
                 "`app/assets/IMAGE_CREDITS.md`. Logo and icons drawn for this project.")

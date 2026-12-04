@@ -126,7 +126,7 @@ def build_feature_table(details, order_table, orders, order_products_train):
 
 def sample_customers(feature_table, n_customers, seed=42):
     """
-    The models are trained in scikit-learn (one machine), so we keep a
+    The models are trained with PySpark MLlib, so we keep a
     reproducible random sample of CUSTOMERS (all their candidate products
     are kept together). Sampling customers - not rows - keeps every
     customer's history complete and makes the user-based split possible.

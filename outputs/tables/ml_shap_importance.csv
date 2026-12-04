@@ -1,20 +1,20 @@
 feature,description,mean_abs_shap
-up_orders_since_last,Orders since the customer last bought it,0.5726
-up_order_rate,Share of the customer's orders with this product,0.2749
-up_rate_since_first,Purchase rate since first buying it,0.2185
-up_times_bought,Times this customer bought the product,0.1833
-p_reorder_rate,Product's reorder rate (all customers),0.1786
-u_reorder_ratio,Customer's overall reorder habit,0.1054
-p_purchases,Product popularity (all customers),0.0795
-t_days_since_prior,Days since the previous order,0.0642
-u_avg_basket_size,Customer's average basket size,0.0289
-u_avg_days_between,Customer's average days between orders,0.0278
-u_distinct_products,Different products the customer has bought,0.0251
-aisle_reorder_rate,Aisle's reorder rate,0.0238
-up_avg_cart_position,Customer's usual cart position for it,0.0229
-p_avg_cart_position,Product's usual cart position,0.0228
-t_order_hour,Hour of the next order,0.0212
-u_total_orders,Customer's number of past orders,0.0196
-t_order_dow,Day of the next order,0.0189
-p_buyers,Number of customers who buy the product,0.0136
-department,Product department,0.0119
+up_orders_since_last,Orders since the customer last bought it,0.0951
+up_times_bought,Times this customer bought the product,0.0522
+up_rate_since_first,Purchase rate since first buying it,0.0504
+up_order_rate,Share of the customer's orders with this product,0.049
+p_reorder_rate,Product's reorder rate (all customers),0.0396
+u_reorder_ratio,Customer's overall reorder habit,0.0249
+t_days_since_prior,Days since the previous order,0.0164
+p_purchases,Product popularity (all customers),0.0111
+department,Product department,0.0066
+up_avg_cart_position,Customer's usual cart position for it,0.0061
+u_avg_days_between,Customer's average days between orders,0.0058
+p_avg_cart_position,Product's usual cart position,0.0058
+u_total_orders,Customer's number of past orders,0.0055
+aisle_reorder_rate,Aisle's reorder rate,0.0049
+t_order_dow,Day of the next order,0.0043
+u_distinct_products,Different products the customer has bought,0.004
+t_order_hour,Hour of the next order,0.0038
+u_avg_basket_size,Customer's average basket size,0.0038
+p_buyers,Number of customers who buy the product,0.0027

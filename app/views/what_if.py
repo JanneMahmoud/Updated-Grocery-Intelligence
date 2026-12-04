@@ -213,9 +213,9 @@ if outside:
 # ---------------------------------------------------------------------------
 # 3. Prediction + explanation (same saved pipeline as every other page)
 # ---------------------------------------------------------------------------
-score = float(bundle["pipeline"].predict_proba(X)[:, 1][0])
+score = float(bundle["predict"](X)[0])
 likely = score >= meta["threshold"]
-shap_df = utils.xai.shap_table(bundle["explainer"], bundle["pipeline"], X)
+shap_df = utils.xai.shap_table(bundle["explainer"], X)
 explanation = utils.xai.explain_row(shap_df.iloc[0], X.iloc[0])
 explanation["value"] = [("empty (filled automatically)" if not isinstance(v, str) and pd.isna(v) else v)
                         for v in explanation["value"]]

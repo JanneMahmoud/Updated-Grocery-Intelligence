@@ -92,7 +92,7 @@ with tabs[1]:
     with st.container(border=True):
         utils.section_title("All results (validation set)", "shield")
         st.dataframe(comp, hide_index=True, use_container_width=True)
-        html('<div class="muted">cv_pr_auc = mean of 3-fold GroupKFold on the tuning subset · '
+        html('<div class="muted">cv_pr_auc = mean of 3-fold grouped CV (by customer) on the tuning subset · '
              'other metrics on the validation set at each model\'s best-F1 threshold · '
              'size_mb = saved pipeline size (complexity).</div>')
     col1, col2 = st.columns(2)
@@ -102,12 +102,9 @@ with tabs[1]:
     with col2, st.container(border=True):
         utils.section_title("Selected model", "check")
         st.markdown(f"**{meta['model_name']}** ({meta['model_version']}) — highest validation PR-AUC.")
-        # Show the settings of the model that was actually saved (read from the pipeline itself)
-        loaded, _ = utils.load_model_bundle()
-        model = loaded["pipeline"].named_steps["model"] if loaded else None
-        shown = (meta.get("best_params", {}) if meta["model_version"] == "tuned" or model is None else
-                 {k: model.get_params()[k] for k in meta.get("best_params", {}) if k in model.get_params()})
-        st.caption("Settings of the saved model" + (" (scikit-learn defaults)" if meta["model_version"] == "baseline" else ""))
+        # For a tuned model these are the selected Spark parameters; a baseline uses Spark defaults.
+        shown = meta.get("best_params", {}) if meta["model_version"] == "tuned" else {}
+        st.caption("Settings of the saved model" + (" (PySpark defaults)" if meta["model_version"] == "baseline" else ""))
         if shown:
             st.json(shown, expanded=True)
         if meta["model_version"] == "baseline" and meta.get("best_params"):

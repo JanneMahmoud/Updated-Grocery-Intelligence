@@ -1,7 +1,7 @@
 # Grocery Intelligence: Big Data Analytics & Machine Learning
 
 University project on the **Instacart Market Basket Analysis** dataset:
-PySpark for Big Data processing, scikit-learn + SHAP for an explainable
+PySpark for Big Data processing, PySpark MLlib + SHAP for an explainable
 "next-order reorder" model, and a grocery-themed Streamlit dashboard.
 
 **Run order:** setup → `check_setup.py` → notebook 01 → notebook 02 → `streamlit run app/app.py`
@@ -117,7 +117,7 @@ Run `notebooks/02_machine_learning.ipynb` (or `.py`) top to bottom (needs notebo
 Settings at the top of the notebook (`N_CUSTOMERS`, `TUNE_ROWS`, `N_ITER`) control the run time.
 Halve them if training is too slow.
 
-Outputs: `models/reorder_pipeline.joblib` (preprocessing + model), `models/model_metadata.json`,
+Outputs: `models/reorder_pipeline/` (Spark pipeline: preprocessing + model), `models/model_metadata.json`,
 `models/app_customers.parquet` (test customers for the app), and `outputs/tables/ml_*.csv`.
 
 ### 3.3 The dashboard

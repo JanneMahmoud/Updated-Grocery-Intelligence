@@ -1,13 +1,12 @@
 {
   "model_name": "Gradient Boosting",
-  "model_version": "baseline",
+  "model_version": "tuned",
   "best_params": {
-    "min_samples_leaf": 50,
-    "max_leaf_nodes": 31,
-    "max_iter": 100,
-    "learning_rate": 0.03,
-    "l2_regularization": 1.0,
-    "class_weight": null
+    "stepSize": 0.1,
+    "maxIter": 200,
+    "maxDepth": 3,
+    "subsamplingRate": 0.8,
+    "weightCol": "weight_balanced"
   },
   "numeric_features": [
     "u_total_orders",
@@ -32,32 +31,32 @@
   "categorical_features": [
     "department"
   ],
-  "threshold": 0.2314,
-  "scores_are_calibrated": true,
-  "brier_score": 0.0721,
+  "threshold": 0.72,
+  "scores_are_calibrated": false,
+  "brier_score": 0.1695,
   "validation_metrics": {
-    "accuracy": 0.8806,
-    "precision": 0.4129,
-    "recall": 0.4832,
-    "f1": 0.4453,
-    "roc_auc": 0.8338,
-    "pr_auc": 0.4264,
-    "threshold": 0.2314
+    "accuracy": 0.8728,
+    "precision": 0.3938,
+    "recall": 0.5024,
+    "f1": 0.4415,
+    "roc_auc": 0.8305,
+    "pr_auc": 0.4146,
+    "threshold": 0.72
   },
   "test_metrics": {
-    "accuracy": 0.8797,
-    "precision": 0.405,
-    "recall": 0.4628,
-    "f1": 0.4319,
-    "roc_auc": 0.8269,
-    "pr_auc": 0.4101,
-    "threshold": 0.2314
+    "accuracy": 0.87,
+    "precision": 0.3818,
+    "recall": 0.4969,
+    "f1": 0.4318,
+    "roc_auc": 0.8293,
+    "pr_auc": 0.4128,
+    "threshold": 0.72
   },
   "n_customers_sampled": 11956,
   "n_rows": {
-    "train": 535603,
-    "validation": 115752,
-    "test": 113900
+    "train": 533632,
+    "validation": 118981,
+    "test": 112642
   },
   "positive_rate": 0.0984,
   "ml_findings": [
@@ -66,5 +65,5 @@
     "Products bought once are in the next order 4.8% of the time; products bought 20+ times: 47.3%.",
     "Department matters: dairy eggs has the highest next-order share (13.0%), personal care the lowest (3.8%)."
   ],
-  "sklearn_version": "1.5.2"
+  "pyspark_version": "3.5.7"
 }

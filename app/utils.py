@@ -15,7 +15,6 @@ import re
 import sys
 from pathlib import Path
 
-import joblib
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -68,6 +67,13 @@ def load_json(path_str):
         return json.load(f)
 
 
+@st.cache_resource(show_spinner="Starting Spark…")
+def get_spark_session():
+    """One local Spark session for the app (used to load and run the saved model)."""
+    from src.config import get_spark
+    return get_spark("GroceryIntelligenceApp")
+
+
 def load_kpis():
     path = TABLES_DIR / "kpis.json"
     if not path.exists():
@@ -77,28 +83,33 @@ def load_kpis():
 
 @st.cache_resource(show_spinner="Loading the trained model…")
 def load_model_bundle():
-    """Pipeline + metadata + test customers + SHAP explainer (loaded once per server)."""
-    needed = [MODELS_DIR / "reorder_pipeline.joblib", MODELS_DIR / "model_metadata.json",
+    """Spark pipeline + metadata + test customers + SHAP explainer (loaded once per server)."""
+    from pyspark.ml import PipelineModel
+
+    needed = [MODELS_DIR / "reorder_pipeline", MODELS_DIR / "model_metadata.json",
               MODELS_DIR / "app_customers.parquet", MODELS_DIR / "shap_background.parquet"]
     for path in needed:
         if not path.exists():
             return None, f"Missing file: models/{path.name}. Run notebooks/02_machine_learning.py."
 
-    pipeline = joblib.load(needed[0])
+    spark = get_spark_session()
+    pipeline = PipelineModel.load(str(needed[0]))
     metadata = load_json(str(needed[1]))
     customers = pd.read_parquet(needed[2])
     background = pd.read_parquet(needed[3])
 
     # Schema check: the app must give the model EXACTLY the training columns
-    features = metadata["numeric_features"] + metadata["categorical_features"]
-    trained_on = list(pipeline.named_steps["prep"].feature_names_in_)
+    numeric = metadata["numeric_features"]
+    categorical = metadata["categorical_features"]
+    features = numeric + categorical
     missing_cols = [c for c in features if c not in customers.columns]
-    if trained_on != features or missing_cols:
+    if missing_cols:
         return None, ("Feature schema mismatch between the saved model and the app data. "
                       "Re-run notebooks/02_machine_learning.py.")
 
-    explainer = xai.make_explainer(pipeline, background[features])
-    return {"pipeline": pipeline, "meta": metadata, "customers": customers,
+    predict, predict_encoded, mapping = xai.build_scorer(pipeline, numeric, categorical, spark)
+    explainer = xai.make_explainer(predict_encoded, background[features], numeric, categorical, mapping)
+    return {"pipeline": pipeline, "predict": predict, "meta": metadata, "customers": customers,
             "features": features, "explainer": explainer}, None
 
 
@@ -117,7 +128,7 @@ def predict_customer(user_id):
     rows = bundle["customers"][bundle["customers"]["user_id"] == user_id].copy()
     if rows.empty:
         return rows
-    rows["score"] = bundle["pipeline"].predict_proba(rows[bundle["features"]])[:, 1]
+    rows["score"] = bundle["predict"](rows[bundle["features"]])
     rows["predicted"] = (rows["score"] >= bundle["meta"]["threshold"]).astype(int)
     rows = rows.sort_values("score", ascending=False).reset_index(drop=True)
     rows["rank"] = rows.index + 1
@@ -128,7 +139,7 @@ def explain_prediction(rows, product_id):
     """SHAP contributions for one product of one customer."""
     bundle = model_bundle_or_stop()
     one = rows[rows["product_id"] == product_id]
-    shap_df = xai.shap_table(bundle["explainer"], bundle["pipeline"], one[bundle["features"]])
+    shap_df = xai.shap_table(bundle["explainer"], one[bundle["features"]])
     return xai.explain_row(shap_df.iloc[0], one[bundle["features"]].iloc[0])
 
 

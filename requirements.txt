@@ -10,6 +10,8 @@ pandas==2.2.3
 numpy==1.26.4
 
 # Machine Learning + Explainable AI
+# Training, tuning and evaluation use PySpark MLlib. scikit-learn is only a
+# dependency of SHAP, which provides the model-agnostic explanations.
 scikit-learn==1.5.2
 shap==0.46.0
 joblib==1.4.2

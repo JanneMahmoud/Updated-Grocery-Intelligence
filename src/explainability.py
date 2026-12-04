@@ -1,23 +1,25 @@
 """
 explainability.py
 -----------------
-SHAP explanations for the final model (global and local).
+SHAP explanations for the final PySpark MLlib model (global and local).
 
-SHAP gives every feature a contribution for one prediction:
+PySpark MLlib has no built-in SHAP, so the saved Spark pipeline is explained
+with SHAP's model-agnostic KernelExplainer. SHAP gives every feature a
+contribution for one prediction:
   positive value -> pushes the model score UP   (more likely to be reordered)
   negative value -> pushes the model score DOWN
-For tree models the contributions are in "log-odds" units of the score;
-we only use their sign and size to explain, never as probabilities.
 
-The 'department' column is one-hot encoded into many 0/1 columns by the
-pipeline. To keep explanations readable we add those columns back together
-into ONE 'department' contribution (SHAP values can be summed this way).
+The 'department' column is one-hot encoded for the explainer (the same way the
+old pipeline encoded it). To keep explanations readable we add those columns
+back together into ONE 'department' contribution (SHAP values can be summed).
 """
 
 import numpy as np
 import pandas as pd
 import shap
-from sklearn.linear_model import LogisticRegression
+from pyspark.ml.feature import StringIndexerModel
+
+from src import model_training as mt
 
 FRIENDLY_NAMES = {
     "u_total_orders": "Customer's number of past orders",
@@ -46,32 +48,80 @@ def friendly(name):
     return FRIENDLY_NAMES.get(name, name)
 
 
-def transform(pipeline, X):
-    """Apply the fitted preprocessing step and return a dense array + clean names."""
-    prep = pipeline.named_steps["prep"]
-    Xt = prep.transform(X)
-    if hasattr(Xt, "toarray"):
-        Xt = Xt.toarray()
-    names = [n.split("__", 1)[1] for n in prep.get_feature_names_out()]
-    return Xt, names
+def category_labels(pipeline_model):
+    """Map each categorical input column to the categories learned by StringIndexer."""
+    mapping = {}
+    for stage in pipeline_model.stages:
+        if isinstance(stage, StringIndexerModel):
+            input_cols = stage.getInputCols()
+            if len(input_cols) == 1:                 # the project has one: department
+                mapping[input_cols[0]] = list(stage.labels)
+    return mapping
 
 
-def make_explainer(pipeline, background_X):
-    """TreeExplainer for tree models, LinearExplainer for Logistic Regression."""
-    model = pipeline.named_steps["model"]
-    if isinstance(model, LogisticRegression):
-        background, _ = transform(pipeline, background_X)
-        return shap.LinearExplainer(model, background)
-    return shap.TreeExplainer(model)
+def encode_for_shap(X, numeric_features, categorical_features, mapping):
+    """One-hot encode the category columns into a numeric matrix for KernelExplainer."""
+    data = X.reset_index(drop=True)
+    parts = [data[list(numeric_features)].astype(float)]
+    names = list(numeric_features)
+    for col in categorical_features:
+        for label in mapping.get(col, []):
+            colname = f"{col}_{label}"
+            parts.append((data[col] == label).astype(float).rename(colname))
+            names.append(colname)
+    return pd.concat(parts, axis=1), names
 
 
-def shap_table(explainer, pipeline, X):
+def build_scorer(pipeline_model, numeric_features, categorical_features, spark):
+    """
+    Return three things:
+      predict_raw     : pandas DataFrame with the original columns -> scores
+      predict_encoded : numeric one-hot matrix (what KernelExplainer calls) -> scores
+      mapping         : category labels learned by the pipeline
+    """
+    mapping = category_labels(pipeline_model)
+
+    def predict_raw(pdf):
+        return mt.predict_scores(pipeline_model, pdf, numeric_features, categorical_features, spark)
+
+    shap_names = list(numeric_features)
+    for col in categorical_features:
+        shap_names += [f"{col}_{label}" for label in mapping.get(col, [])]
+
+    def predict_encoded(matrix):
+        encoded = pd.DataFrame(np.asarray(matrix, dtype=float), columns=shap_names)
+        raw = encoded[list(numeric_features)].copy()
+        for col in categorical_features:
+            labels = mapping.get(col, [])
+            cols = [f"{col}_{label}" for label in labels]
+            block = encoded[cols].to_numpy() if cols else np.zeros((len(encoded), 0))
+            if cols:
+                idx = block.argmax(axis=1)
+                is_set = block.sum(axis=1) > 0
+                raw[col] = [labels[i] if is_set[j] else "__unknown__" for j, i in enumerate(idx)]
+            else:
+                raw[col] = "__unknown__"
+        return predict_raw(raw[list(numeric_features) + list(categorical_features)])
+
+    return predict_raw, predict_encoded, mapping
+
+
+def make_explainer(predict_encoded, background_X, numeric_features, categorical_features, mapping):
+    """Model-agnostic KernelExplainer around the Spark model (works for every model)."""
+    background, _ = encode_for_shap(background_X, numeric_features, categorical_features, mapping)
+    explainer = shap.KernelExplainer(predict_encoded, background.values, l1_reg=0)
+    explainer._shap_columns = (numeric_features, categorical_features, mapping)
+    return explainer
+
+
+def shap_table(explainer, X, nsamples=200):
     """
     SHAP values for the POSITIVE class, one column per ORIGINAL feature
     (the one-hot department columns are summed into 'department').
     """
-    Xt, names = transform(pipeline, X)
-    values = explainer.shap_values(Xt)
+    numeric_features, categorical_features, mapping = explainer._shap_columns
+    matrix, names = encode_for_shap(X, numeric_features, categorical_features, mapping)
+    values = explainer.shap_values(matrix, nsamples=nsamples)
     if isinstance(values, list):          # some models return [class0, class1]
         values = values[1]
     values = np.asarray(values)
@@ -79,9 +129,12 @@ def shap_table(explainer, pipeline, X):
         values = values[:, :, 1]
 
     df = pd.DataFrame(values, columns=names, index=X.index)
-    dept_cols = [c for c in df.columns if c.startswith("department_")]
-    df["department"] = df[dept_cols].sum(axis=1)
-    return df.drop(columns=dept_cols)
+    for col in categorical_features:
+        cols = [c for c in df.columns if c.startswith(f"{col}_")]
+        if cols:
+            df[col] = df[cols].sum(axis=1)
+            df = df.drop(columns=cols)
+    return df
 
 
 def base_value(explainer):

@@ -12,6 +12,9 @@
 # 12. Final evaluation on the untouched test set + error analysis + reliability
 # 13. Explainable AI (SHAP)
 # 14. Save the pipeline and the data used by the dashboard
+#
+# All Machine Learning is done with **PySpark MLlib** (preprocessing pipeline,
+# Logistic Regression, Random Forest, Gradient Boosting, tuning and evaluation).
 
 # %% 0. Setup
 import json
@@ -24,16 +27,12 @@ while not (PROJECT_ROOT / "src").exists() and PROJECT_ROOT != PROJECT_ROOT.paren
     PROJECT_ROOT = PROJECT_ROOT.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import joblib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import shap
-import sklearn
-from sklearn.calibration import calibration_curve
-from sklearn.linear_model import LinearRegression
-from sklearn.metrics import brier_score_loss, precision_recall_curve, roc_curve
-from sklearn.model_selection import GroupKFold, cross_val_score
+from pyspark.ml import PipelineModel
+from pyspark.sql import functions as F
 
 from src import data_processing as dp
 from src import explainability as xai
@@ -48,14 +47,52 @@ pd.set_option("display.max_columns", 30)
 # ---- Settings (sized for a 16 GB laptop) ---------------------------------------
 N_CUSTOMERS = 12_000    # customers sampled for model training (~800K candidate rows)
 TUNE_ROWS = 150_000     # rows (whole customers) used for the hyper-parameter search
-N_ITER = 8              # random parameter combinations tried per model
+N_ITER = 4              # GBT recovery grid has 4 combinations; LR/RF are not re-tuned
 SEED = mt.RANDOM_STATE  # 42 everywhere -> reproducible results
+
+# ---- Recovery settings ---------------------------------------------------------
+# Every fitted model is checkpointed right away, so an interrupted run resumes
+# instead of refitting. LR and RF reuse their winning settings from the tuning
+# run that finished on 2026-12-04 (same search space, same seed).
+CHECKPOINT_DIR = MODELS_DIR / "checkpoints"
+PRESET_TUNED_PARAMS = {
+    "Logistic Regression": {"regParam": 0.1, "weightCol": "weight_balanced"},
+    "Random Forest": {"numTrees": 200, "maxDepth": 10, "minInstancesPerNode": 50,
+                      "featureSubsetStrategy": "0.5", "weightCol": "weight_balanced"},
+}
+PRESET_TUNED_CV = {"Logistic Regression": 0.3775, "Random Forest": 0.4012}
 
 
 def save_table(df, name, show=True):
     df.to_csv(TABLES_DIR / f"{name}.csv", index=False)
     if show:
         print(df.to_string(index=False))
+
+
+def checkpoint_path(name, version):
+    slug = name.lower().replace(" ", "_")
+    return CHECKPOINT_DIR / f"{slug}_{version}"
+
+
+def load_checkpoint(name, version, expected_params=None, expected_grid=None):
+    """Resume support: (model, metadata) if this stage already finished, else None."""
+    loaded = mt.load_checkpoint(checkpoint_path(name, version))
+    if loaded is None:
+        return None
+    model, metadata = loaded
+    if expected_params is not None and metadata.get("params") != expected_params:
+        print(f"   stale checkpoint ignored for {name} ({version}): parameters changed")
+        return None
+    if expected_grid is not None and metadata.get("search_space") != expected_grid:
+        print(f"   stale checkpoint ignored for {name} ({version}): search grid changed")
+        return None
+    return model, metadata
+
+
+def save_checkpoint(name, version, model, metadata):
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    mt.save_checkpoint(model, checkpoint_path(name, version), metadata)
+    print(f"   checkpoint saved: {checkpoint_path(name, version)}")
 
 
 spark = get_spark()
@@ -96,7 +133,7 @@ n_rows, n_users = feature_table.count(), feature_table.select("user_id").distinc
 print(f"Feature table: {n_rows:,} candidate rows for {n_users:,} customers ({time.time() - start:.0f}s)")
 feature_table.groupBy("label").count().show()
 
-# %% 7.2 Reproducible customer sample for scikit-learn
+# %% 7.2 Reproducible customer sample for the models
 sample_sdf = fe.sample_customers(feature_table, N_CUSTOMERS, seed=SEED)
 dp.save_parquet(sample_sdf, "ml_sample")
 data = dp.load_parquet(spark, "ml_sample").toPandas()
@@ -222,7 +259,14 @@ def vif_table(df, columns):
     rows = []
     for col in columns:
         others = [c for c in columns if c != col]
-        r2 = LinearRegression().fit(df[others], df[col]).score(df[others], df[col])
+        design = df[others].to_numpy(dtype=float)
+        target = df[col].to_numpy(dtype=float)
+        design = np.column_stack([np.ones(len(design)), design])
+        coef, *_ = np.linalg.lstsq(design, target, rcond=None)
+        residual = target - design @ coef
+        ss_res = float(np.sum(residual ** 2))
+        ss_tot = float(np.sum((target - target.mean()) ** 2))
+        r2 = 1 - ss_res / ss_tot if ss_tot else 0.0
         rows.append({"feature": col, "vif": round(1 / max(1 - r2, 1e-6), 1)})
     return pd.DataFrame(rows).sort_values("vif", ascending=False)
 
@@ -231,7 +275,7 @@ vif = vif_table(data[fe.NUMERIC_FEATURES].sample(50_000, random_state=SEED).fill
 save_table(vif, "ml_vif")
 print("\nVIF > 10 means a feature is largely explained by others. Tree models handle this; "
       "for Logistic Regression it can make single coefficients unstable, but L2 "
-      "regularisation (parameter C) limits the effect. We keep all features and compare models.")
+      "regularisation (parameter regParam) limits the effect. We keep all features and compare models.")
 
 # %% 9.4 Relationship between two key numeric features (scatter)
 s = data.sample(6000, random_state=SEED)
@@ -274,66 +318,122 @@ for i, f in enumerate(ml_findings, 1):
 # **Removed / not used:** user_id, product_id (identifiers), product_name and aisle name
 # (text, display only; aisle information enters through aisle_reorder_rate), the
 # helper columns up_first_order / up_last_order (replaced by the ratio features).
+#
+# **Pipeline (PySpark MLlib):** Imputer (median) → StringIndexer + OneHotEncoder
+# (department) → VectorAssembler → StandardScaler → classifier. It is fitted on the
+# training data only, so validation/test data never influence the learned steps.
 
-# %% 10.1 Define X and y, split by customer
+# %% 10.1 Define X and y, split by customer with PySpark
+train_sdf, val_sdf, test_sdf = mt.split_by_customer(
+    mt.cast_feature_types(sample_sdf, fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES), seed=SEED)
+
+# Class weights are added on the training data only (used by the tuned models)
+train_sdf = mt.add_class_weights(train_sdf)
+
+for name, part in [("train", train_sdf), ("validation", val_sdf), ("test", test_sdf)]:
+    stats = part.agg(F.count("*").alias("rows"),
+                     F.countDistinct("user_id").alias("customers"),
+                     F.avg("label").alias("positive_rate")).first()
+    print(f"{name:<11} rows {stats['rows']:>8,} | customers {stats['customers']:>6,} | "
+          f"positive rate {stats['positive_rate']:.2%}")
+
+train_users = train_sdf.select("user_id").distinct()
+val_users = val_sdf.select("user_id").distinct()
+test_users = test_sdf.select("user_id").distinct()
+overlap = (train_users.intersect(test_users).count()
+           + train_users.intersect(val_users).count()
+           + val_users.intersect(test_users).count())
+print(f"Customers in more than one set: {overlap}  (must be 0)")
+
 X_cols = fe.ALL_FEATURES
-train_df, val_df, test_df = mt.split_by_customer(data)
-for name, part in [("train", train_df), ("validation", val_df), ("test", test_df)]:
-    print(f"{name:<11} rows {len(part):>8,} | customers {part['user_id'].nunique():>6,} | "
-          f"positive rate {part['label'].mean():.2%}")
-
-overlap = (set(train_df.user_id) & set(test_df.user_id)) | (set(train_df.user_id) & set(val_df.user_id))
-print(f"Customers in more than one set: {len(overlap)}  (must be 0)")
-
-X_train, y_train, g_train = train_df[X_cols], train_df["label"], train_df["user_id"]
-X_val, y_val = val_df[X_cols], val_df["label"]
-X_test, y_test = test_df[X_cols], test_df["label"]
 
 # %% 10.2 Class imbalance
-print(f"Positive rate in training data: {y_train.mean():.2%}")
+print(f"Positive rate in training data: {train_sdf.agg(F.avg('label')).first()[0]:.2%}")
 print("""Handling: we do NOT oversample. Instead (1) we evaluate with F1, PR-AUC and ROC-AUC,
 (2) we choose the decision threshold on the validation set, and (3) the tuning step can
-choose class_weight='balanced'. All of these use training/validation data only.""")
+choose balanced class weights (weightCol='weight_balanced'). All of these use training/validation data only.""")
 
 # %% [markdown]
 # ## 11. Model Development
 
 # %% 11.1 Baselines (default hyper-parameters)
-tune_df = mt.subsample_customers(train_df, TUNE_ROWS)
-X_tune, y_tune, g_tune = tune_df[X_cols], tune_df["label"], tune_df["user_id"]
-print(f"Tuning/CV subset: {len(tune_df):,} rows from {tune_df['user_id'].nunique():,} customers")
+tune_sdf = mt.subsample_customers(train_sdf, TUNE_ROWS)
+tune_stats = tune_sdf.agg(F.count("*").alias("rows"),
+                          F.countDistinct("user_id").alias("customers")).first()
+print(f"Tuning/CV subset: {tune_stats['rows']:,} rows from {tune_stats['customers']:,} customers")
 
 results, fitted = [], {}
-for name, model in mt.default_models().items():
-    pipe = mt.make_pipeline(model, fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES)
-    cv = cross_val_score(pipe, X_tune, y_tune, groups=g_tune, cv=GroupKFold(3),
-                         scoring="average_precision", n_jobs=1)
-    seconds = mt.fit_timed(pipe, X_train, y_train)
-    metrics, _ = mt.evaluate_on(pipe, X_val, y_val)
-    results.append({"model": name, "version": "baseline", "cv_pr_auc": cv.mean(), **metrics,
-                    "train_seconds": seconds, "size_mb": mt.model_size_mb(pipe),
-                    "complexity": mt.describe_complexity(pipe)})
-    fitted[(name, "baseline")] = pipe
-    print(f"{name:<20} CV PR-AUC {cv.mean():.4f} | val F1 {metrics['f1']:.4f} | {seconds:.0f}s")
+for name, estimator in mt.default_models().items():
+    resumed = load_checkpoint(name, "baseline", expected_params={})
+    if resumed is not None:
+        model, metadata = resumed
+        results.append(metadata["result"])
+        fitted[(name, "baseline")] = model
+        print(f"{name:<20} resumed baseline from checkpoint "
+              f"(CV PR-AUC {metadata['cv_pr_auc']:.4f})")
+        continue
+    pipe = mt.make_pipeline(estimator, fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES)
+    cv = mt.cross_val_pr_auc(pipe, tune_sdf, n_folds=3, seed=SEED)
+    model, seconds = mt.fit_timed(pipe, train_sdf)
+    metrics, _ = mt.evaluate_on(model, val_sdf)
+    row = {"model": name, "version": "baseline", "cv_pr_auc": cv, **metrics,
+           "train_seconds": seconds, "size_mb": mt.model_size_mb(model),
+           "complexity": mt.describe_complexity(model)}
+    results.append(row)
+    fitted[(name, "baseline")] = model
+    save_checkpoint(name, "baseline", model,
+                    {"model": name, "version": "baseline", "params": {},
+                     "cv_pr_auc": cv, "validation_metrics": metrics,
+                     "train_seconds": seconds, "result": row})
+    print(f"{name:<20} CV PR-AUC {cv:.4f} | val F1 {metrics['f1']:.4f} | {seconds:.0f}s")
 
-# %% 11.2 Hyper-parameter tuning (randomised search, 3-fold GroupKFold on the tuning subset)
+# %% 11.2 Hyper-parameter tuning (randomised search, 3-fold grouped CV on the tuning subset)
+# LR and RF reuse their winning settings from the interrupted run (no repeated
+# search); GBT runs the small 4-combination recovery grid with the same CV.
 best_params = {}
-for name, model in mt.default_models().items():
+for name in mt.default_models():
     start = time.time()
-    pipe = mt.make_pipeline(model, fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES)
-    search = mt.tune(pipe, mt.SEARCH_SPACES[name], X_tune, y_tune, g_tune, n_iter=N_ITER)
-    best_params[name] = search.best_params_
-    print(f"{name:<20} best CV PR-AUC {search.best_score_:.4f} in {time.time() - start:.0f}s")
-    print("   ", {k.replace('model__', ''): v for k, v in search.best_params_.items()})
+    preset = PRESET_TUNED_PARAMS.get(name)
+    grid = json.loads(json.dumps(mt.SEARCH_SPACES[name]))
+    resumed = load_checkpoint(name, "tuned",
+                              expected_params=preset,
+                              expected_grid=None if preset is not None else grid)
+    if resumed is not None:
+        tuned_model, metadata = resumed
+        best_params[name] = metadata["params"]
+        results.append(metadata["result"])
+        fitted[(name, "tuned")] = tuned_model
+        print(f"{name:<20} resumed tuned model from checkpoint "
+              f"(CV PR-AUC {metadata['cv_pr_auc']:.4f})")
+        continue
+    if preset is not None:
+        best, cv_score = preset, PRESET_TUNED_CV[name]
+        print(f"{name:<20} reusing tuned parameters from the previous run "
+              f"(CV PR-AUC {cv_score:.4f})")
+        print("   ", best)
+    else:
+        best, cv_score = mt.tune(name, mt.SEARCH_SPACES[name],
+                                 fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES, tune_sdf,
+                                 n_iter=N_ITER, n_folds=3, seed=SEED)
+        print(f"{name:<20} best CV PR-AUC {cv_score:.4f} in {time.time() - start:.0f}s")
+        print("   ", best)
+    best_params[name] = best
 
     # Refit the best settings on the FULL training set
-    tuned = mt.make_pipeline(model, fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES).set_params(**search.best_params_)
-    seconds = mt.fit_timed(tuned, X_train, y_train)
-    metrics, _ = mt.evaluate_on(tuned, X_val, y_val)
-    results.append({"model": name, "version": "tuned", "cv_pr_auc": search.best_score_, **metrics,
-                    "train_seconds": seconds, "size_mb": mt.model_size_mb(tuned),
-                    "complexity": mt.describe_complexity(tuned)})
-    fitted[(name, "tuned")] = tuned
+    tuned_pipe = mt.make_pipeline(mt.build_estimator(name, **best),
+                                  fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES)
+    tuned_model, seconds = mt.fit_timed(tuned_pipe, train_sdf)
+    metrics, _ = mt.evaluate_on(tuned_model, val_sdf)
+    row = {"model": name, "version": "tuned", "cv_pr_auc": cv_score, **metrics,
+           "train_seconds": seconds, "size_mb": mt.model_size_mb(tuned_model),
+           "complexity": mt.describe_complexity(tuned_model)}
+    results.append(row)
+    fitted[(name, "tuned")] = tuned_model
+    save_checkpoint(name, "tuned", tuned_model,
+                    {"model": name, "version": "tuned", "params": best,
+                     "search_space": None if preset is not None else grid,
+                     "cv_pr_auc": cv_score, "validation_metrics": metrics,
+                     "train_seconds": seconds, "result": row})
 
 # %% 11.3 Compare default vs tuned on the VALIDATION set
 comparison = pd.DataFrame(results).round(4)
@@ -353,21 +453,30 @@ viz.save_figure(fig, "11_3_model_comparison")
 # %% 11.4 Select the final model (by validation PR-AUC)
 best_row = comparison.sort_values("pr_auc", ascending=False).iloc[0]
 final_name, final_version = best_row["model"], best_row["version"]
-final_pipe = fitted[(final_name, final_version)]
+final_model = fitted[(final_name, final_version)]
 threshold = float(best_row["threshold"])
 print(f"Selected: {final_name} ({final_version}) - highest validation PR-AUC {best_row['pr_auc']:.4f}")
 print(f"Decision threshold (best F1 on validation): {threshold:.3f}")
+
+# Save the selected model right away, before ablation/SHAP can fail.
+selected_row = {k: (v.item() if hasattr(v, "item") else v) for k, v in best_row.items()}
+save_checkpoint(final_name, "final", final_model,
+                {"model": final_name, "version": final_version,
+                 "params": best_params.get(final_name, {}),
+                 "selection_metric": "validation pr_auc",
+                 "threshold": threshold, "result": selected_row})
 
 # %% 11.5 Do the engineered features help? (same model type, with vs without)
 ablation = []
 for label, num_cols, cat_cols in [("Basic counts only", fe.BASIC_FEATURES, []),
                                   ("All engineered features", fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES)]:
-    model = mt.default_models()[final_name]
-    pipe = mt.make_pipeline(model, num_cols, cat_cols)
     if final_version == "tuned":
-        pipe.set_params(**best_params[final_name])
-    pipe.fit(train_df[num_cols + cat_cols], y_train)
-    m, _ = mt.evaluate_on(pipe, val_df[num_cols + cat_cols], y_val)
+        estimator = mt.build_estimator(final_name, **best_params[final_name])
+    else:
+        estimator = mt.default_models()[final_name]
+    pipe = mt.make_pipeline(estimator, num_cols, cat_cols)
+    model, _ = mt.fit_timed(pipe, train_sdf)
+    m, _ = mt.evaluate_on(model, val_sdf)
     ablation.append({"feature_set": label, "n_features": len(num_cols + cat_cols),
                      "pr_auc": m["pr_auc"], "roc_auc": m["roc_auc"], "f1": m["f1"]})
 save_table(pd.DataFrame(ablation).round(4), "ml_feature_ablation")
@@ -376,17 +485,21 @@ save_table(pd.DataFrame(ablation).round(4), "ml_feature_ablation")
 # ## 12. Final Evaluation (test set used ONCE)
 
 # %% 12.1 Test metrics and validation vs test
-val_metrics, val_scores = mt.evaluate_on(final_pipe, X_val, y_val, threshold)
-test_metrics, test_scores = mt.evaluate_on(final_pipe, X_test, y_test, threshold)
+val_metrics, _ = mt.evaluate_on(final_model, val_sdf, threshold)
+names_sdf = dp.load_parquet(spark, "products_full").select("product_id", "product_name", "aisle")
+test_named = test_sdf.join(names_sdf, "product_id", "left")
+test_metrics, test_out = mt.evaluate_on(final_model, test_named, threshold)
 val_vs_test = pd.DataFrame([{"set": "validation", **val_metrics}, {"set": "test", **test_metrics}]).round(4)
 save_table(val_vs_test, "ml_val_vs_test")
 
 # %% 12.2 Confusion matrix, ROC and precision-recall curves (test)
-cm = mt.confusion(y_test, test_scores, threshold)
+cm = mt.confusion(test_out, threshold)
 pd.DataFrame(cm, index=["actual_0", "actual_1"], columns=["pred_0", "pred_1"]).to_csv(
     TABLES_DIR / "ml_confusion_matrix.csv")
-fpr, tpr, _ = roc_curve(y_test, test_scores)
-prec, rec, _ = precision_recall_curve(y_test, test_scores)
+
+scores_df = test_out.select("label", "score").toPandas()
+fpr, tpr = mt.roc_curve_points(scores_df["label"], scores_df["score"])
+prec, rec = mt.pr_curve_points(scores_df["label"], scores_df["score"])
 step = max(1, len(fpr) // 300)          # keep ~300 points for the dashboard
 pd.DataFrame({"fpr": fpr[::step], "tpr": tpr[::step]}).to_csv(TABLES_DIR / "ml_roc_curve.csv", index=False)
 step = max(1, len(prec) // 300)
@@ -408,7 +521,7 @@ axes[1].set_xlabel("False positive rate")
 axes[1].set_ylabel("True positive rate")
 axes[1].legend()
 axes[2].plot(rec, prec, color=SERIES[1], linewidth=2, label=f"PR-AUC {test_metrics['pr_auc']:.3f}")
-axes[2].axhline(y_test.mean(), color=OTHER_GREY, linestyle="--", label="Random")
+axes[2].axhline(y=scores_df["label"].mean(), color=OTHER_GREY, linestyle="--", label="Random")
 axes[2].set_title("Precision-recall curve (test)")
 axes[2].set_xlabel("Recall")
 axes[2].set_ylabel("Precision")
@@ -416,14 +529,16 @@ axes[2].legend()
 viz.save_figure(fig, "12_2_test_evaluation")
 
 # %% 12.3 Error analysis - where does the model fail?
-test_pred = (test_scores >= threshold).astype(int)
-err_times = mt.error_breakdown(test_df, y_test.values, test_pred, "up_times_bought",
-                               bins=[0, 1, 2, 3, 5, 10, 20, 100])
-err_dept = mt.error_breakdown(test_df, y_test.values, test_pred, "department")
+errors = test_out.select("product_name", "up_times_bought", "up_orders_since_last",
+                         "department", "label", "score").toPandas()
+errors["predicted"] = (errors["score"] >= threshold).astype(int)
+
+err_times = mt.error_breakdown(errors, errors["label"].values, errors["predicted"].values,
+                               "up_times_bought", bins=[0, 1, 2, 3, 5, 10, 20, 100])
+err_dept = mt.error_breakdown(errors, errors["label"].values, errors["predicted"].values, "department")
 save_table(err_times, "ml_error_by_times_bought")
 save_table(err_dept.sort_values("false_negatives", ascending=False), "ml_error_by_department", show=False)
 
-errors = test_df.assign(score=test_scores, predicted=test_pred)
 fn = errors[(errors["label"] == 1) & (errors["predicted"] == 0)]
 fp = errors[(errors["label"] == 0) & (errors["predicted"] == 1)]
 print(f"\nFalse negatives: {len(fn):,} | median times bought {fn['up_times_bought'].median():.0f}")
@@ -434,11 +549,9 @@ print("\nExamples of wrong predictions (false positives):")
 print(fp.nlargest(5, "score")[["product_name", "up_times_bought", "up_orders_since_last", "score"]].to_string(index=False))
 
 # %% 12.4 Reliability: are the scores calibrated probabilities?
-frac_pos, mean_score = calibration_curve(y_test, test_scores, n_bins=10, strategy="quantile")
-brier = brier_score_loss(y_test, test_scores)
-calib = pd.DataFrame({"mean_score": mean_score.round(4), "observed_rate": frac_pos.round(4)})
+calib, brier = mt.calibration_points(scores_df["label"], scores_df["score"])
 save_table(calib, "ml_calibration")
-max_gap = float(np.abs(frac_pos - mean_score).max())
+max_gap = float(np.abs(calib["mean_score"] - calib["observed_rate"]).max())
 scores_are_calibrated = max_gap < 0.05
 print(f"\nBrier score {brier:.4f} | largest gap between score and observed rate: {max_gap:.3f}")
 print("Conclusion:", "scores are close to observed rates." if scores_are_calibrated else
@@ -446,7 +559,7 @@ print("Conclusion:", "scores are close to observed rates." if scores_are_calibra
 
 fig, ax = viz.new_figure(6, 5)
 ax.plot([0, 1], [0, 1], color=OTHER_GREY, linestyle="--", label="Perfect calibration")
-ax.plot(mean_score, frac_pos, color=SERIES[0], marker="o", linewidth=2, label="Model")
+ax.plot(calib["mean_score"], calib["observed_rate"], color=SERIES[0], marker="o", linewidth=2, label="Model")
 ax.set_xlabel("Average model score")
 ax.set_ylabel("Observed share reordered")
 ax.set_title("Reliability (calibration) curve - test")
@@ -455,12 +568,22 @@ viz.save_figure(fig, "12_4_calibration")
 
 # %% [markdown]
 # ## 13. Explainable AI (SHAP)
+#
+# PySpark MLlib has no built-in SHAP, so SHAP's model-agnostic **KernelExplainer**
+# is used around the saved Spark pipeline. It explains the same features the model
+# uses; the one-hot department columns are summed into one 'department' contribution.
 
 # %% 13.1 Global explanation - which features drive the predictions?
-shap_sample = X_test.sample(min(3000, len(X_test)), random_state=SEED)
-background = X_train.sample(min(500, len(X_train)), random_state=SEED)
-explainer = xai.make_explainer(final_pipe, background)
-shap_df = xai.shap_table(explainer, final_pipe, shap_sample)
+shap_sample = (test_named.select("product_id", "product_name", *fe.ALL_FEATURES)
+               .orderBy(F.rand(SEED)).limit(200).toPandas())
+background = (train_sdf.select(*fe.ALL_FEATURES)
+              .orderBy(F.rand(SEED)).limit(100).toPandas())
+
+predict_raw, predict_encoded, mapping = xai.build_scorer(
+    final_model, fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES, spark)
+explainer = xai.make_explainer(predict_encoded, background,
+                               fe.NUMERIC_FEATURES, fe.CATEGORICAL_FEATURES, mapping)
+shap_df = xai.shap_table(explainer, shap_sample)
 importance = xai.global_importance(shap_df)
 save_table(importance, "ml_shap_importance")
 
@@ -480,7 +603,7 @@ plt.title("SHAP summary plot (test sample)")
 viz.save_figure(plt.gcf(), "13_1_shap_summary")
 
 # %% 13.2 Local explanation - why this prediction?
-sample_scores = mt.positive_scores(final_pipe, shap_sample)
+sample_scores = predict_raw(shap_sample)
 examples = {"likely to be reordered": shap_sample.index[np.argmax(sample_scores)],
             "unlikely to be reordered": shap_sample.index[np.argmin(sample_scores)]}
 fig, axes = plt.subplots(1, 2, figsize=(15, 5))
@@ -489,8 +612,8 @@ for ax, (title, idx) in zip(axes, examples.items()):
     colors = [SERIES[2] if c > 0 else SERIES[4] for c in expl["contribution"]]
     ax.barh(expl["description"], expl["contribution"], color=colors, height=0.6)
     ax.axvline(0, color=OTHER_GREY)
-    product = test_df.loc[idx, "product_name"]
-    ax.set_title(f"{viz.short(product, 35)}\nscore {mt.positive_scores(final_pipe, shap_sample.loc[[idx]])[0]:.2f}"
+    product = shap_sample.loc[idx, "product_name"]
+    ax.set_title(f"{viz.short(product, 35)}\nscore {predict_raw(shap_sample.loc[[idx]])[0]:.2f}"
                  f" ({title})", fontsize=10)
     print(f"\n{product} - {title}:")
     for sentence in xai.plain_language(xai.explain_row(shap_df.loc[idx], shap_sample.loc[idx])):
@@ -516,11 +639,11 @@ unfairly (occasional shoppers, rare products)? Remember: it cannot suggest never
 # ## 14. Save the Final Pipeline and Dashboard Data
 
 # %% 14.1 Save model + metadata
-joblib.dump(final_pipe, MODELS_DIR / "reorder_pipeline.joblib")
+final_model.write().overwrite().save(str(MODELS_DIR / "reorder_pipeline"))
 metadata = {
     "model_name": final_name,
     "model_version": final_version,
-    "best_params": {k.replace("model__", ""): v for k, v in best_params.get(final_name, {}).items()},
+    "best_params": best_params.get(final_name, {}),
     "numeric_features": fe.NUMERIC_FEATURES,
     "categorical_features": fe.CATEGORICAL_FEATURES,
     "threshold": threshold,
@@ -529,24 +652,27 @@ metadata = {
     "validation_metrics": {k: round(float(v), 4) for k, v in val_metrics.items()},
     "test_metrics": {k: round(float(v), 4) for k, v in test_metrics.items()},
     "n_customers_sampled": int(data["user_id"].nunique()),
-    "n_rows": {"train": len(train_df), "validation": len(val_df), "test": len(test_df)},
+    "n_rows": {"train": train_sdf.count(), "validation": val_sdf.count(), "test": test_sdf.count()},
     "positive_rate": round(float(data["label"].mean()), 4),
     "ml_findings": ml_findings,
-    "sklearn_version": sklearn.__version__,
+    "pyspark_version": spark.version,
 }
 with open(MODELS_DIR / "model_metadata.json", "w") as f:
     json.dump(metadata, f, indent=2, default=str)
 print(json.dumps(metadata["test_metrics"], indent=2))
 
 # %% 14.2 Data for the Predictions page: TEST customers only (never seen in training)
-cadence = dp.load_parquet(spark, "user_cadence").select("user_id", "cadence_group").toPandas()
-app_rows = test_df.merge(cadence, on="user_id", how="left")
-app_rows[["user_id", "product_id", "product_name", "aisle", "cadence_group"] + X_cols + ["label"]] \
-    .to_parquet(MODELS_DIR / "app_customers.parquet", index=False)
+cadence = dp.load_parquet(spark, "user_cadence").select("user_id", "cadence_group")
+app_sdf = (test_named.join(cadence, "user_id", "left")
+           .select("user_id", "product_id", "product_name", "aisle", "cadence_group",
+                   *X_cols, "label"))
+app_sdf.toPandas().to_parquet(MODELS_DIR / "app_customers.parquet", index=False)
 background.to_parquet(MODELS_DIR / "shap_background.parquet", index=False)
-print(f"Saved {app_rows['user_id'].nunique():,} test customers for the dashboard")
+print(f"Saved {app_sdf.select('user_id').distinct().count():,} test customers for the dashboard")
 
 # %% 14.3 Re-load check: the saved pipeline gives identical scores
-reloaded = joblib.load(MODELS_DIR / "reorder_pipeline.joblib")
-same = np.allclose(reloaded.predict_proba(X_test.head(1000))[:, 1], test_scores[:1000])
-print("Reloaded pipeline gives identical scores:", same)
+reloaded = PipelineModel.load(str(MODELS_DIR / "reorder_pipeline"))
+check = test_sdf.select(*X_cols).limit(1000)
+old_scores = mt.add_score(final_model, check).select("score").toPandas()["score"].to_numpy()
+new_scores = mt.add_score(reloaded, check).select("score").toPandas()["score"].to_numpy()
+print("Reloaded pipeline gives identical scores:", np.allclose(np.sort(old_scores), np.sort(new_scores)))
