@@ -23,3 +23,5 @@ streamlit==1.40.2
 
 # Run "# %%" cells in VS Code
 ipykernel==6.29.5
+
+install-jdk==1.1.0

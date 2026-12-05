@@ -11,3 +11,5 @@ __pycache__/
 .streamlit/secrets.toml
 .venv/
 models/checkpoints/
+# Hadoop checksum files
+*.crc
