@@ -1,6 +1,8 @@
 .venv/
 venv/
 data/
+!models/**/data/
+!models/**/data/**
 original_files_backup/
 __pycache__/
 *.py[cod]
